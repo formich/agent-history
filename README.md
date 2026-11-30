@@ -55,7 +55,7 @@ curl -fsSL https://github.com/formich/agent-history/releases/latest/download/age
 ```
 
 Run the same command again to update. To pin a version, replace `latest/download` with
-`download/v1.2.0`; every [release](https://github.com/formich/agent-history/releases) also
+`download/vX.Y.Z` (the tag of that version); every [release](https://github.com/formich/agent-history/releases) also
 ships a `SHA256SUMS` file if you want to verify the download.
 
 Or, to follow development, clone the repo and symlink the script:
@@ -130,18 +130,20 @@ All optional. Each agent's own data-directory variable is honoured too (see
 |---|---|---|
 | `AGENT_HISTORY_LANG` | from `LANG` | `en` or `it` |
 | `AGENT_HISTORY_CONFIG` | `~/.config/agent-history/config.toml` | Config file path (`$XDG_CONFIG_HOME` is honoured) |
-| `AGENT_HISTORY_ROOTS` | `Dev:dev:code:src:projects:repos:git:workspace:Developer` | Folders under `$HOME` that contain your repos; the next path segment becomes the project name |
+| `AGENT_HISTORY_ROOTS` | `Dev:dev:code:src:projects:repos:git:workspace:Developer` | Folders under `$HOME` that contain your repos, used when a session's folder isn't inside a git repository (for example because it was removed); the next path segment becomes the project name. An entry can span several levels, like `work/clients` |
 
 ## How it works
 
 Coding agents store each session as a local file, usually JSON Lines. `agent-history` reads
 those files (read-only, except when you rename a conversation where the agent supports it),
-keeps a small index in `~/.cache/agent-history/`, and hands off to the agent's own resume
+keeps a small index in `~/.cache/agent-history/` (readable only by you), and hands off to the agent's own resume
 command when you pick one.
 
-Projects are recognised from the session's folder: `~/<root>/<repo>/…` (see
-`AGENT_HISTORY_ROOTS`), git worktrees in `…/worktrees/<repo>/<name>` and agent-managed
-worktrees such as `<repo>/.claude/worktrees/<name>` all count as `<repo>`.
+Projects are recognised from the session's folder: the git repository it belongs to, at any
+depth under your home (linked worktrees count as their main repository, submodules as their
+parent). Worktrees in `…/worktrees/<repo>/<name>` and agent-managed ones such as
+`<repo>/.claude/worktrees/<name>` count as `<repo>` even after they are removed. Folders
+outside a repository fall back to `~/<root>/<project>/…` (see `AGENT_HISTORY_ROOTS`).
 
 This is an unofficial tool, not affiliated with the makers of any of the agents it supports.
 Session formats are internal to each agent and may change; if something breaks after an

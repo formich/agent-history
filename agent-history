@@ -28,8 +28,10 @@ even if it's switched off.
 Environment:
   AGENT_HISTORY_LANG    "en" or "it" (default: from LANG / LC_ALL)
   AGENT_HISTORY_CONFIG  config file path
-  AGENT_HISTORY_ROOTS   colon-separated folder names under $HOME that hold your
-                        repos (default: Dev:dev:code:src:projects:repos:git:workspace:Developer)
+  AGENT_HISTORY_ROOTS   colon-separated folders under $HOME that hold your repos, used
+                        when a folder isn't in a git repository (e.g. it was removed);
+                        entries may span levels, like work/clients
+                        (default: Dev:dev:code:src:projects:repos:git:workspace:Developer)
   Each agent's own data-dir variable is honoured too: CLAUDE_CONFIG_DIR (Claude Code),
   CODEX_HOME (Codex), PI_CODING_AGENT_DIR / PI_CODING_AGENT_SESSION_DIR (pi).
 
@@ -38,6 +40,7 @@ https://github.com/formich/agent-history — MIT License
 from __future__ import annotations
 
 import dataclasses
+import functools
 import glob
 import json
 import os
@@ -66,7 +69,7 @@ from textual.widgets import Footer, Input, Label, OptionList, SelectionList, Spa
 from textual.widgets.selection_list import Selection
 from textual.widgets.option_list import Option
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 HOME = os.path.expanduser("~")
 CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
@@ -76,8 +79,11 @@ CONFIG = os.environ.get("AGENT_HISTORY_CONFIG") or os.path.join(
     os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "agent-history", "config.toml")
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"),
                      "agent-history", "index-v5.json")
-ROOTS = set((os.environ.get("AGENT_HISTORY_ROOTS") or os.environ.get("CLAUDE_HISTORY_ROOTS")
-             or "Dev:dev:code:src:projects:repos:git:workspace:Developer").split(":"))
+# folders under $HOME that hold repos; an entry can span several levels (work/clients)
+ROOTS = sorted({tuple(x for x in r.replace("\\", "/").split("/") if x)
+                for r in (os.environ.get("AGENT_HISTORY_ROOTS") or os.environ.get("CLAUDE_HISTORY_ROOTS")
+                          or "Dev:dev:code:src:projects:repos:git:workspace:Developer").split(":")} - {()},
+               key=len, reverse=True)
 
 # ── i18n ───────────────────────────────────────────────────────────────────
 
@@ -439,8 +445,30 @@ def session_files(agent: str) -> int:
     return len(SOURCES[agent][0]())
 
 
+def tidy_cache() -> None:
+    """Keep the cache folder private and drop indexes left by older versions (they hold prompts too)."""
+    folder = os.path.dirname(CACHE)
+    if os.name == "posix":
+        try:
+            os.chmod(folder, 0o700)
+        except OSError:
+            pass
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    current = os.path.basename(CACHE)
+    for name in names:
+        if name.startswith("index-v") and name.endswith((".json", ".json.tmp")) and name != current:
+            try:
+                os.unlink(os.path.join(folder, name))
+            except OSError:
+                pass
+
+
 def load_index(agents: set[str] | None = None) -> list[dict]:
     agents = set(AGENTS) if agents is None else agents
+    tidy_cache()
     try:
         with open(CACHE) as fh:
             if os.name == "posix":
@@ -531,7 +559,8 @@ def project_of(cwd: str | None) -> tuple[str, str]:
 
     Handles git worktrees kept in a ``worktrees/<repo>/<name>`` folder, Claude
     Code's ``<repo>/.claude/worktrees/<name>`` and the Codex app's
-    ``~/Documents/Codex/<date>/<task>`` scratch folders.
+    ``~/Documents/Codex/<date>/<task>`` scratch folders. Otherwise the project
+    is the git repository the folder is in, then the folder under one of ROOTS.
     """
     if not cwd:
         return "?", ""
@@ -546,9 +575,63 @@ def project_of(cwd: str | None) -> tuple[str, str]:
             return parts[n - 1], "/".join(parts[n + 2:])
         if p == "worktrees" and n + 1 < len(parts):
             return parts[n + 1], "/".join(parts[n + 2:])
-    if parts[0] in ROOTS and len(parts) >= 2:
-        return parts[1], "/".join(parts[2:])
+    found = git_project(cwd)
+    if found:
+        return found
+    for root in ROOTS:  # longest first
+        k = len(root)
+        if tuple(parts[:k]) == root and len(parts) > k:
+            return parts[k], "/".join(parts[k + 1:])
     return parts[0], "/".join(parts[1:])
+
+
+def git_project(cwd: str) -> tuple[str, str] | None:
+    """(repo, place) of the git repository holding cwd, looking no higher than $HOME.
+
+    Works for removed folders too: missing levels are skipped on the way up.
+    """
+    home = os.path.normpath(HOME)
+    d = os.path.normpath(cwd)
+    while d != home and os.path.dirname(d) != d:
+        hit = repo_at(d)
+        if hit:
+            name, linked = hit
+            inner = os.path.relpath(cwd, d)
+            inner = "" if inner == "." else inner.replace(os.sep, "/")
+            # a linked worktree is a place inside its main repository
+            return name, "/".join(x for x in (os.path.basename(d) if linked else "", inner) if x)
+        d = os.path.dirname(d)
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def repo_at(d: str) -> tuple[str, bool] | None:
+    """(repo name, is a linked worktree) if d is the top of a git checkout."""
+    g = os.path.join(d, ".git")
+    try:
+        if os.path.isdir(g):
+            return os.path.basename(d), False
+        if not os.path.isfile(g):
+            return None
+        with open(g, encoding="utf-8", errors="replace") as fh:
+            line = fh.readline().strip()
+    except OSError:
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    gitdir = os.path.normpath(os.path.join(d, line[7:].strip()))
+    sep = os.sep
+    if f"{sep}worktrees{sep}" in gitdir:  # <repo>/.git/worktrees/<id>
+        repo = gitdir.rsplit(f"{sep}worktrees{sep}", 1)[0]
+        base = os.path.basename(repo)
+        if base.startswith("."):  # .git, .bare
+            base = os.path.basename(os.path.dirname(repo))
+        elif base.endswith(".git"):  # bare repo.git
+            base = base[:-4]
+        return base or os.path.basename(d), True
+    if f"{sep}modules{sep}" in gitdir:  # a submodule belongs to its superproject
+        return None
+    return os.path.basename(d), False
 
 
 def parse_ts(ts):
@@ -625,18 +708,28 @@ def row_prompt(i: dict, terms: list[str], width: int = 56) -> Text:
     t.append_text(title)
     t.append("\n")
     t.append("● ", style=color_for(i["project"]))
-    t.append(i["project"], style=INK_2)
-    if i["place"]:
-        t.append("  " + fit(i["place"], width - len(i["project"]) - 4), style=MUTED)
+    project = fit(i["project"], width - 2)
+    t.append(project, style=INK_2)
+    if i["place"] and width - len(project) - 4 > 1:
+        t.append("  " + fit(i["place"], width - len(project) - 4), style=MUTED)
     t.append("\n  ")
     t.append_text(agent_mark(i["agent"]))
-    when = f"  ·  {i['dt']:%H:%M}" if i["dt"] else ""
     count = S["message"] if i["n_user"] == 1 else S["messages"].format(n=i["n_user"])
-    t.append(f"{when}  ·  {count}", style=MUTED)
-    if not i["exists"]:
-        used = 4 + len(AGENTS[i["agent"]]["short"]) + len(when) + 5 + len(count)
-        gone = f"  ·  ⚠ {S['folder_gone']}"
-        t.append(gone if used + len(gone) <= width else "  ⚠", style=CRITICAL)
+    bits = ([f"{i['dt']:%H:%M}"] if i["dt"] else []) + [count]
+    room = width - 4 - len(AGENTS[i["agent"]]["short"])  # indent, glyph, space, agent name
+    warns = [""] if i["exists"] else [f"⚠ {S['folder_gone']}", "⚠"]
+    # narrow lists: shorten the folder warning, then the separators, then cut the end
+    for sep in ("  ·  ", " · "):
+        for warn in warns:
+            if len("".join(sep + b for b in bits + ([warn] if warn else []))) <= room:
+                break
+        else:
+            continue
+        break
+    tail = sep + warn if warn else ""
+    t.append(fit("".join(sep + b for b in bits), max(1, room - len(tail))), style=MUTED)
+    if tail:
+        t.append(tail, style=CRITICAL)
     snip = snippet(i, terms, width)
     if snip:
         t.append("\n")
